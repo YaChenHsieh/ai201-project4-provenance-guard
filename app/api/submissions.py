@@ -1,7 +1,7 @@
 import uuid
 from datetime import datetime, timezone
 
-from fastapi import APIRouter, status
+from fastapi import APIRouter, Request, status
 
 from app.models.requests import SubmissionRequest
 from app.models.responses import (
@@ -11,43 +11,14 @@ from app.models.responses import (
     TransparencyLabel,
 )
 from app.services.audit import write_attribution_decision
+from app.services.labels import select_label
+from app.services.limiter import limiter
 from app.services.scoring import compute_scores
+from app.services import store
 from app.signals.pattern_repetition import analyze_pattern_repetition
 from app.signals.stylometric import analyze_stylometric_consistency
 
 router = APIRouter(tags=["Submissions"])
-
-# §12 — Exact label texts from planning.md
-_LABEL_AI = (
-    "Possible AI assistance detected: Our automated analysis found strong "
-    "signals that AI tools may have been used to create or substantially revise "
-    "this content. This result is an estimate, not proof of authorship."
-)
-_LABEL_HUMAN = (
-    "Likely human-created: Our automated analysis found strong signals "
-    "consistent with human-written content. This result is an estimate and "
-    "does not verify authorship."
-)
-_LABEL_UNCERTAIN = (
-    "Attribution uncertain: Our automated analysis could not confidently "
-    "determine whether AI tools were involved. This content should not be "
-    "treated as confirmed AI-generated or confirmed human-created."
-)
-
-# §12 — High-confidence threshold for selecting the ai/human label variants
-_HIGH_CONFIDENCE_THRESHOLD = 0.75
-
-
-def _select_label(result: str, confidence: float) -> TransparencyLabel:
-    """
-    §12: Select the transparency label variant.
-    The ai/human variants require confidence >= 0.75; everything else is uncertain.
-    """
-    if result == "likely_ai" and confidence >= _HIGH_CONFIDENCE_THRESHOLD:
-        return TransparencyLabel(variant="likely_ai", text=_LABEL_AI)
-    if result == "likely_human" and confidence >= _HIGH_CONFIDENCE_THRESHOLD:
-        return TransparencyLabel(variant="likely_human", text=_LABEL_HUMAN)
-    return TransparencyLabel(variant="uncertain", text=_LABEL_UNCERTAIN)
 
 
 @router.post(
@@ -71,7 +42,9 @@ def _select_label(result: str, confidence: float) -> TransparencyLabel:
         503: {"description": "Attribution pipeline temporarily unavailable"},
     },
 )
-def create_submission(body: SubmissionRequest) -> AttributionResponse:
+@limiter.limit("10/minute")
+@limiter.limit("100/day")
+def create_submission(request: Request, body: SubmissionRequest) -> AttributionResponse:
     submission_id = f"sub_{uuid.uuid4().hex[:8]}"
     created_at = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
@@ -103,9 +76,13 @@ def create_submission(body: SubmissionRequest) -> AttributionResponse:
     )
 
     # --- §12: Select transparency label ---
-    label = _select_label(scoring.result, scoring.confidence)
+    label = select_label(scoring.result, scoring.confidence)
 
     # --- Audit log ---
+    audit_signals = [
+        {"name": s.name, "ai_likelihood": s.ai_likelihood, "details": s.details}
+        for s in signals
+    ]
     write_attribution_decision(
         submission_id=submission_id,
         result=scoring.result,
@@ -113,14 +90,19 @@ def create_submission(body: SubmissionRequest) -> AttributionResponse:
         confidence=scoring.confidence,
         signal_difference=scoring.signal_difference,
         disagreement_penalty=scoring.disagreement_penalty,
-        signals=[
-            {"name": s.name, "ai_likelihood": s.ai_likelihood, "details": s.details}
-            for s in signals
-        ],
+        signals=audit_signals,
         status="analyzed",
     )
 
-    # TODO (M5): persist submission to database
+    # --- Persist to in-memory store (M5: replace with SQLite) ---
+    store.save_submission(
+        submission_id=submission_id,
+        result=scoring.result,
+        ai_likelihood=scoring.combined_ai_score,
+        confidence=scoring.confidence,
+        signals=audit_signals,
+        status="analyzed",
+    )
 
     return AttributionResponse(
         submission_id=submission_id,

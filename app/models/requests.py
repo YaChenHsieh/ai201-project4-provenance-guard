@@ -1,7 +1,7 @@
 from enum import Enum
 from typing import Optional
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 
 class ContentType(str, Enum):
@@ -51,3 +51,24 @@ class SubmissionRequest(BaseModel):
             stripped = v.strip()
             return stripped if stripped else None
         return None
+
+
+class AppealRequest(BaseModel):
+    creator_id: Optional[str] = Field(
+        None,
+        description="Optional identifier for the creator submitting the appeal.",
+        examples=["creator_123"],
+    )
+    creator_reasoning: str = Field(
+        ...,
+        description="Creator's explanation for why the decision should be reviewed.",
+        examples=["I wrote this myself. The repeated structure is an intentional stylistic choice."],
+    )
+
+    @field_validator("creator_reasoning")
+    @classmethod
+    def creator_reasoning_not_empty(cls, v: str) -> str:
+        stripped = v.strip()
+        if not stripped:
+            raise ValueError("creator_reasoning must not be empty")
+        return stripped

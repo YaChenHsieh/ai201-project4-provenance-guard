@@ -1462,3 +1462,349 @@ The following features are not currently implemented. Each one addresses a speci
 | Model-based perplexity scoring | New Signal 4 | Fundamental LLM probability signature | `transformers`, GPU optional |
 
 The formality score and structural template detection can be implemented within the existing heuristic framework. Perplexity uniformity is a medium-cost addition. Model-based scoring is the highest-impact but highest-cost improvement and is best treated as a v2 milestone.
+
+---
+
+## 33. Rate Limiting
+
+Rate limiting is enforced per client IP address using [SlowAPI](https://github.com/laurentS/slowapi), the FastAPI equivalent of Flask-Limiter. Limits are applied at the endpoint level and stored in in-process memory (suitable for a single-worker server; swap in a Redis backend for multi-worker deployments).
+
+### Limits in Effect
+
+| Endpoint | Limit | Window |
+|---|---|---|
+| `POST /api/v1/submissions` | 10 requests | per minute |
+| `POST /api/v1/submissions` | 100 requests | per day |
+| `POST /api/v1/submissions/{id}/appeals` | 5 requests | per hour |
+
+When a limit is exceeded the server returns:
+
+```
+HTTP 429 Too Many Requests
+{"error": "Rate limit exceeded: 10 per 1 minute"}
+```
+
+### Reasoning
+
+**Submissions — 10 per minute**
+
+A writer submitting their own work would rarely click "submit" more than once or twice a minute. Ten requests per minute gives generous headroom for rapid iteration (paste → edit → resubmit) while stopping a script that floods the endpoint in a tight loop. A typical automated scraper running at maximum speed would hit this limit within the first second; a real user would never notice it.
+
+**Submissions — 100 per day**
+
+Even a very active creator revising and resubmitting a piece dozens of times across a full day would stay well under 100. The daily cap is the second line of defence: it catches slow-burn abuse that stays under the per-minute limit by spacing requests out, and it bounds the number of audit log entries any single IP can generate in a 24-hour period.
+
+**Appeals — 5 per hour**
+
+An appeal is a deliberate, human action — a creator who genuinely disagrees with a result would typically write one appeal, not five. Five per hour is permissive enough to allow testing and edge-case scenarios while making bulk appeal creation from a script expensive. A lower limit was considered (1 per hour) but rejected because it would frustrate developers iterating during testing. The appeals endpoint uses a **shared limit scope** so that the 5/hour budget is counted across all submission IDs for a given IP — without this, the per-URL keying used by SlowAPI would give each unique submission URL its own independent 5/hour bucket, effectively removing the limit for a client submitting many appeals against different submissions.
+
+### Implementation Notes
+
+- The shared `Limiter` instance lives in `app/services/limiter.py` and is imported by both routers and registered on `app.state` in `main.py`.
+- `@limiter.limit("10/minute")` and `@limiter.limit("100/day")` are stacked on the submission handler; SlowAPI enforces both simultaneously.
+- `@limiter.shared_limit("5/hour", scope="appeals")` is used on the appeal handler instead of `@limiter.limit()` to ensure all appeal URLs share one bucket per IP.
+- Both handlers declare `request: Request` as their first parameter, which is required by SlowAPI to inspect the incoming request.
+- Tests reset the in-memory storage before each test via a `conftest.py` autouse fixture so that rate-limit counters do not bleed between test cases.
+
+---
+
+## 34. Rate Limiting — Live Verification
+
+The following output was captured by sending 12 rapid POST requests to a running server while the 10-per-minute limit was active. Requests 1–10 succeed; requests 11 and 12 are rejected.
+
+**Note:** macOS reserves port 5000 for AirPlay. The server was started on port 8000:
+
+```
+uvicorn app.main:app --port 8000
+```
+
+**Command run:**
+
+```bash
+for i in $(seq 1 12); do
+  STATUS=$(curl -s -o /dev/null -w "%{http_code}" -X POST http://localhost:8000/api/v1/submissions \
+    -H "Content-Type: application/json" \
+    -d '{"creator_id": "ratelimit-test", "content_type": "blog_post",
+         "content": "This is a test submission for rate limit testing purposes only, sent to verify the ten per minute cap is enforced."}')
+  echo "Request $i: $STATUS"
+done
+```
+
+**Output:**
+
+```
+Request 1:  201
+Request 2:  201
+Request 3:  201
+Request 4:  201
+Request 5:  201
+Request 6:  201
+Request 7:  201
+Request 8:  201
+Request 9:  201
+Request 10: 201
+Request 11: 429
+Request 12: 429
+```
+
+**429 response body:**
+
+```json
+{"error": "Rate limit exceeded: 10 per 1 minute"}
+```
+
+Requests 1–10 return `201 Created`. Request 11 triggers the limit and returns `429 Too Many Requests`. Request 12 is also rejected. The limit resets after 60 seconds, at which point new submissions are accepted again.
+
+---
+
+## 35. Audit Log — Complete Format and Sample Entries
+
+### Format
+
+The audit log is written to `data/audit.jsonl` as newline-delimited JSON (one JSON object per line). Every entry is structured and machine-readable — no free-form console output. Two event types are written:
+
+| Event type | When written |
+|---|---|
+| `attribution_decision` | Every time a submission is analyzed |
+| `appeal_submitted` | Every time a creator files an appeal |
+
+### Fields Captured Per Event
+
+**`attribution_decision`**
+
+| Field | Description |
+|---|---|
+| `timestamp` | ISO 8601 UTC timestamp |
+| `event_type` | `"attribution_decision"` |
+| `submission_id` | Unique content identifier (`sub_xxxxxxxx`) |
+| `result` | Attribution result: `likely_ai`, `uncertain`, or `likely_human` |
+| `ai_likelihood` | Combined AI score (0.0–1.0) |
+| `confidence` | Confidence in the result (0.0–1.0) |
+| `signal_difference` | Absolute difference between S1 and S2 scores |
+| `disagreement_penalty` | Penalty applied when signal difference > 0.30 |
+| `signals` | Array with both individual signal scores and full sub-signal details |
+| `status` | Submission status at write time (`"analyzed"`) |
+
+**`appeal_submitted`**
+
+| Field | Description |
+|---|---|
+| `timestamp` | ISO 8601 UTC timestamp |
+| `event_type` | `"appeal_submitted"` |
+| `appeal_id` | Unique appeal identifier (`app_xxxxxx`) |
+| `submission_id` | Links back to the original `attribution_decision` entry |
+| `original_result` | The result at the time of the appeal |
+| `original_confidence` | The confidence score at the time of the appeal |
+| `creator_reason` | Creator's explanation verbatim |
+| `new_status` | `"under_review"` |
+
+**Whether an appeal was filed:** Because the log is append-only, appeal status is tracked by looking for an `appeal_submitted` entry with the same `submission_id` as the original `attribution_decision`. The `submission_id` is the join key between the two events.
+
+---
+
+### Sample Entries (4 submissions + 1 appeal)
+
+The following entries were generated by submitting the four reference texts and filing one appeal. All fields were verified present by an automated checker.
+
+---
+
+**Entry 1 — Clearly AI-generated text**
+
+```json
+{
+  "timestamp": "2026-06-28T16:34:25.449Z",
+  "event_type": "attribution_decision",
+  "submission_id": "sub_d9a36597",
+  "result": "uncertain",
+  "ai_likelihood": 0.4365,
+  "confidence": 0.4426,
+  "signal_difference": 0.0231,
+  "disagreement_penalty": 0.0,
+  "signals": [
+    {
+      "name": "stylometric_consistency",
+      "ai_likelihood": 0.4481,
+      "details": {
+        "average_sentence_length": 14.33,
+        "sentence_length_variance": 29.56,
+        "lexical_diversity": 0.8837,
+        "abstract_word_density": 0.2326,
+        "sentence_count": 3,
+        "word_count": 43
+      }
+    },
+    {
+      "name": "pattern_repetition",
+      "ai_likelihood": 0.425,
+      "details": {
+        "formulaic_transition_count": 2,
+        "balanced_framing_count": 1,
+        "repeated_sentence_openings": 0,
+        "repeated_phrase_count": 0,
+        "sentence_count": 3,
+        "word_count": 43
+      }
+    }
+  ],
+  "status": "analyzed"
+}
+```
+
+*Note: This text scores `uncertain` rather than `likely_ai` — a known limitation documented in §29 and §32. The short length (43 words) keeps confidence at 0.44, below the 0.75 threshold.*
+
+---
+
+**Entry 2 — Clearly human-written text**
+
+```json
+{
+  "timestamp": "2026-06-28T16:34:25.451Z",
+  "event_type": "attribution_decision",
+  "submission_id": "sub_40672b8b",
+  "result": "likely_human",
+  "ai_likelihood": 0.0774,
+  "confidence": 0.7882,
+  "signal_difference": 0.1548,
+  "disagreement_penalty": 0.0,
+  "signals": [
+    {
+      "name": "stylometric_consistency",
+      "ai_likelihood": 0.1548,
+      "details": {
+        "average_sentence_length": 11.2,
+        "sentence_length_variance": 44.56,
+        "lexical_diversity": 0.875,
+        "abstract_word_density": 0.0,
+        "sentence_count": 5,
+        "word_count": 56
+      }
+    },
+    {
+      "name": "pattern_repetition",
+      "ai_likelihood": 0.0,
+      "details": {
+        "formulaic_transition_count": 0,
+        "balanced_framing_count": 0,
+        "repeated_sentence_openings": 0,
+        "repeated_phrase_count": 0,
+        "sentence_count": 5,
+        "word_count": 56
+      }
+    }
+  ],
+  "status": "analyzed"
+}
+```
+
+*High sentence-length variance (44.56), zero abstract vocabulary, zero transitions — both signals agree it reads as human-written. Confidence 0.79 ≥ 0.75 → label `likely_human`.*
+
+---
+
+**Entry 3 — Borderline: formal human writing**
+
+```json
+{
+  "timestamp": "2026-06-28T16:34:25.452Z",
+  "event_type": "attribution_decision",
+  "submission_id": "sub_45ed4722",
+  "result": "likely_human",
+  "ai_likelihood": 0.2006,
+  "confidence": 0.6551,
+  "signal_difference": 0.1011,
+  "disagreement_penalty": 0.0,
+  "signals": [
+    {
+      "name": "stylometric_consistency",
+      "ai_likelihood": 0.2511,
+      "details": {
+        "average_sentence_length": 21.5,
+        "sentence_length_variance": 30.25,
+        "lexical_diversity": 0.8605,
+        "abstract_word_density": 0.0,
+        "sentence_count": 2,
+        "word_count": 43
+      }
+    },
+    {
+      "name": "pattern_repetition",
+      "ai_likelihood": 0.15,
+      "details": {
+        "formulaic_transition_count": 0,
+        "balanced_framing_count": 0,
+        "repeated_sentence_openings": 0,
+        "repeated_phrase_count": 0,
+        "sentence_count": 2,
+        "word_count": 43
+      }
+    }
+  ],
+  "status": "analyzed"
+}
+```
+
+*Result is `likely_human` but label is `uncertain` — confidence 0.66 < 0.75, so the gate prevents committing to a strong human label on only 43 words.*
+
+---
+
+**Entry 4 — Borderline: lightly edited AI output**
+
+```json
+{
+  "timestamp": "2026-06-28T16:34:25.453Z",
+  "event_type": "attribution_decision",
+  "submission_id": "sub_f8002475",
+  "result": "likely_human",
+  "ai_likelihood": 0.1449,
+  "confidence": 0.6482,
+  "signal_difference": 0.2898,
+  "disagreement_penalty": 0.0,
+  "signals": [
+    {
+      "name": "stylometric_consistency",
+      "ai_likelihood": 0.2898,
+      "details": {
+        "average_sentence_length": 13.33,
+        "sentence_length_variance": 22.22,
+        "lexical_diversity": 0.9,
+        "abstract_word_density": 0.0,
+        "sentence_count": 3,
+        "word_count": 40
+      }
+    },
+    {
+      "name": "pattern_repetition",
+      "ai_likelihood": 0.0,
+      "details": {
+        "formulaic_transition_count": 0,
+        "balanced_framing_count": 0,
+        "repeated_sentence_openings": 0,
+        "repeated_phrase_count": 0,
+        "sentence_count": 3,
+        "word_count": 40
+      }
+    }
+  ],
+  "status": "analyzed"
+}
+```
+
+*Lightly edited AI loses the formulaic transitions and repetition that Signal 2 detects. S2 = 0.0, S1 = 0.29. The edit removed the patterns without adding natural stylistic irregularity. Documented as a known limitation in §31.*
+
+---
+
+**Entry 5 — Appeal filed against Entry 1**
+
+```json
+{
+  "timestamp": "2026-06-28T16:34:25.455Z",
+  "event_type": "appeal_submitted",
+  "appeal_id": "app_b679ae",
+  "submission_id": "sub_d9a36597",
+  "original_result": "uncertain",
+  "original_confidence": 0.4426,
+  "creator_reason": "I wrote this paragraph myself as a formal introduction to an essay. The structured language reflects academic writing conventions, not AI generation.",
+  "new_status": "under_review"
+}
+```
+
+*The `submission_id` links this appeal back to Entry 1. The original result and confidence are preserved verbatim. The submission status changed to `under_review` in the in-memory store.*

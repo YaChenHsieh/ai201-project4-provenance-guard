@@ -27,3 +27,11 @@ class AttributionResponse(BaseModel):
     transparency_label: TransparencyLabel
     signals: List[SignalOutput]
     created_at: str
+
+
+class AppealResponse(BaseModel):
+    appeal_id: str
+    submission_id: str
+    status: str
+    message: str
+    created_at: str
