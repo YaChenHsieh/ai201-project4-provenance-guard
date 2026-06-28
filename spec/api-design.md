@@ -1,30 +1,44 @@
 # Provenance Guard — API Design
 
-This document defines the core API contract for **Provenance Guard**, a backend system that creative-sharing platforms can use to analyze user-submitted text, estimate whether the content is likely human-created or AI-generated, and return a reader-facing transparency label.
+This document defines the API contract for **Provenance Guard**, a backend attribution-analysis system for creative-sharing platforms. The system accepts text-based creative work, analyzes the content with multiple detection signals, returns an attribution result with confidence, generates a reader-facing transparency label, stores the decision, and writes the event to a structured audit log.
 
-Provenance Guard provides probabilistic attribution analysis rather than definitive proof of authorship. The system is designed to support transparency, auditability, and appeal workflows while avoiding overly absolute claims.
-
----
-
-## 1. Overview
-
-The main API endpoint accepts text-based creative content, such as poems, short story excerpts, blog posts, or other written submissions.
-
-For each submission, the system returns:
-
-* a unique submission identifier,
-* the creator identifier,
-* the final attribution result,
-* a confidence score,
-* the reader-facing transparency label,
-* the internal label variant,
-* the individual detection signals used in the decision,
-* the current decision status,
-* and a timestamp for audit logging.
+Provenance Guard does **not** prove authorship. Its output is an automated estimate. Because AI-text detection can produce false positives and false negatives, the API is designed to communicate uncertainty clearly and support a creator appeal workflow.
 
 ---
 
-## 2. Content Submission Endpoint
+## 1. API Overview
+
+The first version of the API supports three main workflows:
+
+1. Submit creative text for attribution analysis.
+2. Appeal a classification decision.
+3. Optionally retrieve a previous submission or recent audit events for demonstration and review.
+
+The core submission endpoint returns:
+
+- a unique submission ID,
+- the current submission status,
+- the final attribution result,
+- the combined AI-likelihood score,
+- the confidence score,
+- the reader-facing transparency label,
+- the individual detection signal outputs,
+- and a timestamp.
+
+---
+
+## 2. Core Endpoints
+
+| Method | Endpoint | Purpose | Required for first version |
+| :--- | :--- | :--- | :---: |
+| `POST` | `/api/v1/submissions` | Submit text for attribution analysis | Yes |
+| `POST` | `/api/v1/submissions/{submission_id}/appeals` | Submit a creator appeal | Yes |
+| `GET` | `/api/v1/submissions/{submission_id}` | Retrieve one stored submission decision | Optional |
+| `GET` | `/api/v1/log` | Retrieve recent audit events | Optional |
+
+---
+
+## 3. Content Submission Endpoint
 
 ### HTTP Request
 
@@ -34,17 +48,11 @@ POST /api/v1/submissions
 
 ### Purpose
 
-Submit text-based content for attribution analysis.
-
-The endpoint validates the request, authenticates the caller, checks rate limits, runs the submitted text through the multi-signal detection pipeline, calculates a confidence score, selects the appropriate transparency label, stores the decision, writes the result to the audit log, and returns a structured response.
+Accept a piece of text-based creative content, analyze it with two detection signals, calculate an AI-likelihood score and confidence score, select a transparency label, store the decision, write an audit event, and return the full attribution response.
 
 ### Authentication
 
-```http
-Authorization: Bearer <JWT_TOKEN>
-```
-
-The bearer token is used to authenticate the calling platform or user.
+The first course-project version does not require a finalized authentication system. The endpoint may be protected later with platform authentication or account-based limits, but the planned first implementation focuses on request validation, IP-based rate limiting, detection, storage, labels, appeals, and audit logging.
 
 ### Content Type
 
@@ -58,68 +66,59 @@ Content-Type: application/json
 201 Created
 ```
 
-`201 Created` is used because a successful request creates a new submission record and a new attribution decision.
+`201 Created` is recommended because a successful request creates a new submission record and attribution decision.
 
 ---
 
-## 3. Request Headers
+## 4. Request Headers
 
-| Header Name     | Required | Description                                    | Example Value          |
-| :-------------- | :------: | :--------------------------------------------- | :--------------------- |
-| `Authorization` |    Yes   | Bearer token used to authenticate the caller.  | `Bearer eyJhbGciOi...` |
-| `Content-Type`  |    Yes   | Indicates that the request body contains JSON. | `application/json`     |
+| Header Name | Required | Description | Example Value |
+| :--- | :---: | :--- | :--- |
+| `Content-Type` | Yes | Indicates that the request body contains JSON. | `application/json` |
+
+Optional production versions may add an `Authorization` header, but it is not required by the current planning document.
 
 ---
 
-## 4. Request Body
+## 5. Request Body
 
 ### Request Body Schema
 
-| Field          | Type           | Required | Description                                               | Example Value                             |
-| :------------- | :------------- | :------: | :-------------------------------------------------------- | :---------------------------------------- |
-| `creator_id`   | string         |    Yes   | Unique identifier for the creator submitting the content. | `"creator_123"`                           |
-| `content_type` | string         |    Yes   | Type of submitted text content.                           | `"poem"`                                  |
-| `content`      | string         |    Yes   | Full text content to be analyzed for attribution signals. | `"The rain arrived without a warning..."` |
-| `title`        | string or null |    No    | Optional title of the submitted creative work.            | `"Rain at Midnight"`                      |
+| Field | Type | Required | Description | Example Value |
+| :--- | :--- | :---: | :--- | :--- |
+| `title` | string or null | No | Optional title of the submitted creative work. Empty titles are stored as `null`. | `"The Midnight Owl"` |
+| `content` | string | Yes | Full text content to be analyzed. | `"Deep in the forest, an owl waited beneath the silver moon."` |
+| `creator_id` | string or null | No | Optional platform identifier for the creator. | `"creator_123"` |
 
-### Supported `content_type` Values
+### Important Design Choice
 
-```text
-poem
-short_story
-blog_post
-other
-```
+The request body does **not** require a `content_type` field in the first version because the planning document defines the system broadly for poems, short stories, blog posts, song lyrics, essays, and other text-based content without making content type part of the required API contract.
 
 ### Validation Rules
 
-* `creator_id` must not be empty.
-* `content_type` must be one of the supported values.
-* `content` must not be empty.
-* `content` must meet the configured minimum length.
-* `content` must not exceed the configured maximum length.
-* `title`, when provided, must be a string.
-* Unknown request fields may be rejected depending on the final validation configuration.
-
-The exact minimum and maximum content lengths will be finalized during implementation.
+- `content` is required.
+- `content` cannot be empty after trimming whitespace.
+- `content` must contain at least 10 characters.
+- `content` cannot exceed 20,000 characters.
+- Leading and trailing whitespace will be removed.
+- Empty or whitespace-only `title` values will be stored as `null`.
+- `creator_id` is optional.
 
 ---
 
-## 5. Request Example
+## 6. Request Example
 
 ```http
 POST /api/v1/submissions HTTP/1.1
 Host: localhost:8000
-Authorization: Bearer eyJhbGciOi...
 Content-Type: application/json
 ```
 
 ```json
 {
-  "creator_id": "creator_123",
-  "content_type": "poem",
-  "title": "Rain at Midnight",
-  "content": "The rain arrived without a warning, tapping softly against the glass while the city slept beneath the streetlights."
+  "title": "The Midnight Owl",
+  "content": "Deep in the forest, an owl waited beneath the silver moon.",
+  "creator_id": "creator_123"
 }
 ```
 
@@ -127,125 +126,318 @@ Content-Type: application/json
 
 ```bash
 curl -X POST "http://localhost:8000/api/v1/submissions" \
-  -H "Authorization: Bearer eyJhbGciOi..." \
   -H "Content-Type: application/json" \
   -d '{
-    "creator_id": "creator_123",
-    "content_type": "poem",
-    "title": "Rain at Midnight",
-    "content": "The rain arrived without a warning, tapping softly against the glass while the city slept beneath the streetlights."
+    "title": "The Midnight Owl",
+    "content": "Deep in the forest, an owl waited beneath the silver moon.",
+    "creator_id": "creator_123"
   }'
 ```
 
 ---
 
-## 6. Successful Response
+## 7. Submission Processing Flow
 
-### Response Body Schema
+When the submission endpoint receives a request, the backend performs these steps:
 
-| Field                | Type   | Description                                                        |
-| :------------------- | :----- | :----------------------------------------------------------------- |
-| `submission_id`      | string | Unique identifier created for the submitted content.               |
-| `creator_id`         | string | Creator identifier from the request.                               |
-| `content_type`       | string | Type of submitted creative work.                                   |
-| `attribution_result` | string | Final attribution classification.                                  |
-| `confidence_score`   | number | Confidence score between `0.0` and `1.0`.                          |
-| `label_variant`      | string | Internal identifier for the selected transparency label.           |
-| `transparency_label` | string | Plain-language label shown to readers.                             |
-| `signals`            | object | Structured output from each detection signal used in the decision. |
-| `status`             | string | Current status of the attribution decision.                        |
-| `created_at`         | string | ISO 8601 timestamp for the attribution decision.                   |
+1. Validate the submitted `title`, `content`, and optional `creator_id`.
+2. Check whether the requester has exceeded the IP-based rate limit.
+3. Normalize the content for analysis.
+4. Run Signal 1: `stylometric_consistency`.
+5. Run Signal 2: `pattern_repetition`.
+6. Convert each signal result into an AI-likelihood score from `0.0` to `1.0`.
+7. Combine the two scores into one `ai_likelihood` score.
+8. Classify the result as `likely_ai`, `likely_human`, or `uncertain`.
+9. Calculate a separate confidence score.
+10. Select the appropriate reader-facing transparency label.
+11. Store the decision in the database.
+12. Append the attribution decision to `data/audit.jsonl`.
+13. Return the complete API response.
 
-### Possible `attribution_result` Values
+---
 
-| Value          | Meaning                                                                                    |
-| :------------- | :----------------------------------------------------------------------------------------- |
-| `likely_ai`    | The combined signals provide strong evidence associated with AI-generated text.            |
-| `likely_human` | The combined signals provide strong evidence associated with human-created text.           |
-| `uncertain`    | The signals do not provide enough agreement or confidence to support a strong attribution. |
+## 8. Detection Signal Output
 
-### Possible `label_variant` Values
+Each detection signal returns an AI-likelihood score between `0.0` and `1.0`.
 
-| Label Variant           | Intended Use                                                               |
-| :---------------------- | :------------------------------------------------------------------------- |
-| `high_confidence_ai`    | Used when the system strongly supports a likely-AI result.                 |
-| `high_confidence_human` | Used when the system strongly supports a likely-human result.              |
-| `uncertain`             | Used when the result is near a decision boundary or when signals disagree. |
+A higher `ai_likelihood` means the signal found stronger evidence associated with AI-like writing patterns. A higher score does **not** prove AI authorship.
 
-### Possible `status` Values
+### Signal 1: Stylometric Consistency
 
-```text
-completed
-under_review
+This signal measures statistical writing characteristics such as average sentence length, sentence-length variance, lexical diversity, ratio of unique words to total words, punctuation frequency, and paragraph-length consistency.
+
+Example signal output:
+
+```json
+{
+  "name": "stylometric_consistency",
+  "ai_likelihood": 0.68,
+  "details": {
+    "average_sentence_length": 18.4,
+    "sentence_length_variance": 3.2,
+    "lexical_diversity": 0.46
+  }
+}
+```
+
+### Signal 2: Pattern and Repetition Analysis
+
+This signal measures repetitive or formulaic language, such as repeated phrases, repeated sentence openings, overused transition phrases, repeated grammatical structures, repeated conclusion patterns, and overly balanced lists or paragraphs.
+
+Example signal output:
+
+```json
+{
+  "name": "pattern_repetition",
+  "ai_likelihood": 0.74,
+  "details": {
+    "formulaic_transition_count": 5,
+    "repeated_phrase_count": 4,
+    "repeated_sentence_openings": 3
+  }
+}
 ```
 
 ---
 
-## 7. Successful Response Example
+## 9. Signal Aggregation
+
+The first implementation combines the two signal scores using an equal-weight average:
+
+```text
+combined_ai_score =
+    stylometric_score × 0.50
+    + pattern_score × 0.50
+```
+
+Example:
+
+```text
+Stylometric score: 0.70
+Pattern score:     0.80
+
+Combined AI score:
+0.70 × 0.50 + 0.80 × 0.50 = 0.75
+```
+
+Both signals initially receive equal weight because there is not enough evaluation data yet to justify giving one signal more influence.
+
+---
+
+## 10. Attribution Classification
+
+The combined AI score is converted into one of three attribution results.
+
+| Combined AI Score | Attribution Result |
+| ---: | :--- |
+| `0.70–1.00` | `likely_ai` |
+| `0.31–0.69` | `uncertain` |
+| `0.00–0.30` | `likely_human` |
+
+The uncertain range is intentionally wide because automated AI-text detection should not force borderline content into a binary AI/human label.
+
+---
+
+## 11. Confidence Scoring
+
+The `ai_likelihood` score and the `confidence` score represent different ideas:
+
+- `ai_likelihood` shows the direction of the evidence.
+- `confidence` shows how strongly the available signals support the returned result.
+
+Confidence considers:
+
+1. How far the combined AI score is from the uncertain center of `0.50`.
+2. How closely the two detection signals agree.
+3. Whether the content is long enough for meaningful analysis.
+4. Whether the two signals strongly conflict.
+
+Planned calculation:
+
+```text
+distance_confidence = abs(combined_ai_score - 0.50) × 2
+
+signal_difference = abs(stylometric_score - pattern_score)
+
+signal_agreement = 1 - signal_difference
+
+length_factor = min(content_word_count / 100, 1.0)
+
+if signal_difference > 0.30:
+    disagreement_penalty = 0.20
+else:
+    disagreement_penalty = 0.00
+
+confidence =
+    distance_confidence × 0.50
+    + signal_agreement × 0.30
+    + length_factor × 0.20
+    - disagreement_penalty
+```
+
+The final confidence value is limited to the range `0.0–1.0`.
+
+### Confidence Behavior
+
+- Strong agreement between both signals should increase confidence.
+- Strong disagreement between signals should reduce confidence.
+- Very short content should reduce confidence.
+- A borderline score such as `0.51` should not receive the same label as a strong score such as `0.95`.
+- A result with confidence below `0.75` should usually receive the uncertain transparency label or be treated cautiously.
+
+---
+
+## 12. Transparency Labels
+
+The transparency label is the plain-language text displayed to readers. It must not claim that the system has proven authorship.
+
+### Label Selection Rules
+
+| Internal Result | Additional Requirement | Label Variant |
+| :--- | :--- | :--- |
+| `likely_ai` | `ai_likelihood >= 0.70` and `confidence >= 0.75` | `likely_ai` |
+| `likely_human` | `ai_likelihood <= 0.30` and `confidence >= 0.75` | `likely_human` |
+| `uncertain` | Score is between `0.31–0.69`, signals disagree, content is too short, or confidence is below `0.75` | `uncertain` |
+
+### High-Confidence AI Label
+
+Used when the internal classification is `likely_ai` and confidence is at least `0.75`.
+
+```text
+Possible AI assistance detected: Our automated analysis found strong signals that AI tools may have been used to create or substantially revise this content. This result is an estimate, not proof of authorship.
+```
+
+### High-Confidence Human Label
+
+Used when the internal classification is `likely_human` and confidence is at least `0.75`.
+
+```text
+Likely human-created: Our automated analysis found strong signals consistent with human-written content. This result is an estimate and does not verify authorship.
+```
+
+### Uncertain Label
+
+Used for borderline, low-confidence, short-content, or signal-disagreement cases.
+
+```text
+Attribution uncertain: Our automated analysis could not confidently determine whether AI tools were involved. This content should not be treated as confirmed AI-generated or confirmed human-created.
+```
+
+---
+
+## 13. Successful Submission Response
+
+### Response Body Schema
+
+| Field | Type | Description |
+| :--- | :--- | :--- |
+| `submission_id` | string | Unique identifier created for the submitted content. |
+| `status` | string | Current submission status. |
+| `attribution` | object | Final result, AI-likelihood score, and confidence score. |
+| `transparency_label` | object | Reader-facing label variant and exact label text. |
+| `signals` | array | Individual detection signal outputs. |
+| `created_at` | string | ISO 8601 timestamp for the attribution decision. |
+
+### Possible `attribution.result` Values
+
+| Value | Meaning |
+| :--- | :--- |
+| `likely_ai` | The combined signals strongly lean toward AI involvement. |
+| `likely_human` | The combined signals strongly lean toward human-written content. |
+| `uncertain` | The signals do not provide enough support for a strong attribution. |
+
+### Possible Submission Status Values
+
+| Status | Meaning |
+| :--- | :--- |
+| `analyzed` | Initial analysis is complete. |
+| `under_review` | The creator submitted an appeal. |
+| `review_completed` | A human reviewer completed the appeal. |
+| `analysis_failed` | The detection pipeline could not complete. |
+
+The required first implementation should support at least `analyzed` and `under_review`.
+
+---
+
+## 14. Successful Submission Response Example
 
 ```json
 {
-  "submission_id": "sub_8f43c1a2",
-  "creator_id": "creator_123",
-  "content_type": "poem",
-  "attribution_result": "uncertain",
-  "confidence_score": 0.56,
-  "label_variant": "uncertain",
-  "transparency_label": "The origin of this content could not be determined with sufficient confidence.",
-  "signals": {
-    "stylometric_signal": {
-      "score": 0.61,
+  "submission_id": "sub_7f21c8",
+  "status": "analyzed",
+  "attribution": {
+    "result": "uncertain",
+    "ai_likelihood": 0.58,
+    "confidence": 0.61
+  },
+  "transparency_label": {
+    "variant": "uncertain",
+    "text": "Attribution uncertain: Our automated analysis could not confidently determine whether AI tools were involved. This content should not be treated as confirmed AI-generated or confirmed human-created."
+  },
+  "signals": [
+    {
+      "name": "stylometric_consistency",
+      "ai_likelihood": 0.72,
       "details": {
-        "sentence_length_variation": 0.42,
-        "lexical_diversity": 0.67
+        "average_sentence_length": 18.4,
+        "sentence_length_variance": 3.2,
+        "lexical_diversity": 0.46
       }
     },
-    "language_pattern_signal": {
-      "score": 0.51,
+    {
+      "name": "pattern_repetition",
+      "ai_likelihood": 0.44,
       "details": {
-        "repetition_score": 0.48,
-        "predictability_score": 0.54
+        "formulaic_transition_count": 2,
+        "repeated_phrase_count": 1,
+        "repeated_sentence_openings": 1
       }
     }
-  },
-  "status": "completed",
+  ],
   "created_at": "2026-06-24T20:30:00Z"
 }
 ```
 
 ---
 
-## 8. Additional Response Examples
+## 15. Additional Submission Response Examples
 
 ### High-Confidence AI Example
 
 ```json
 {
-  "submission_id": "sub_1a91d02f",
-  "creator_id": "creator_456",
-  "content_type": "blog_post",
-  "attribution_result": "likely_ai",
-  "confidence_score": 0.95,
-  "label_variant": "high_confidence_ai",
-  "transparency_label": "This content is likely AI-generated based on a high-confidence automated analysis. This assessment may not be definitive.",
-  "signals": {
-    "stylometric_signal": {
-      "score": 0.93,
+  "submission_id": "sub_a214ff",
+  "status": "analyzed",
+  "attribution": {
+    "result": "likely_ai",
+    "ai_likelihood": 0.91,
+    "confidence": 0.89
+  },
+  "transparency_label": {
+    "variant": "likely_ai",
+    "text": "Possible AI assistance detected: Our automated analysis found strong signals that AI tools may have been used to create or substantially revise this content. This result is an estimate, not proof of authorship."
+  },
+  "signals": [
+    {
+      "name": "stylometric_consistency",
+      "ai_likelihood": 0.88,
       "details": {
-        "sentence_length_variation": 0.15,
-        "lexical_diversity": 0.44
+        "average_sentence_length": 19.1,
+        "sentence_length_variance": 2.7,
+        "lexical_diversity": 0.43
       }
     },
-    "language_pattern_signal": {
-      "score": 0.97,
+    {
+      "name": "pattern_repetition",
+      "ai_likelihood": 0.94,
       "details": {
-        "repetition_score": 0.89,
-        "predictability_score": 0.96
+        "formulaic_transition_count": 7,
+        "repeated_phrase_count": 5,
+        "repeated_sentence_openings": 4
       }
     }
-  },
-  "status": "completed",
-  "created_at": "2026-06-24T20:31:00Z"
+  ],
+  "created_at": "2026-06-24T20:35:00Z"
 }
 ```
 
@@ -253,39 +445,162 @@ under_review
 
 ```json
 {
-  "submission_id": "sub_41bb7e90",
-  "creator_id": "creator_789",
-  "content_type": "short_story",
-  "attribution_result": "likely_human",
-  "confidence_score": 0.91,
-  "label_variant": "high_confidence_human",
-  "transparency_label": "This content is likely human-created based on a high-confidence automated analysis. This assessment does not verify authorship.",
-  "signals": {
-    "stylometric_signal": {
-      "score": 0.12,
+  "submission_id": "sub_b818aa",
+  "status": "analyzed",
+  "attribution": {
+    "result": "likely_human",
+    "ai_likelihood": 0.18,
+    "confidence": 0.84
+  },
+  "transparency_label": {
+    "variant": "likely_human",
+    "text": "Likely human-created: Our automated analysis found strong signals consistent with human-written content. This result is an estimate and does not verify authorship."
+  },
+  "signals": [
+    {
+      "name": "stylometric_consistency",
+      "ai_likelihood": 0.20,
       "details": {
-        "sentence_length_variation": 0.83,
-        "lexical_diversity": 0.88
+        "average_sentence_length": 12.6,
+        "sentence_length_variance": 11.8,
+        "lexical_diversity": 0.72
       }
     },
-    "language_pattern_signal": {
-      "score": 0.16,
+    {
+      "name": "pattern_repetition",
+      "ai_likelihood": 0.16,
       "details": {
-        "repetition_score": 0.13,
-        "predictability_score": 0.19
+        "formulaic_transition_count": 0,
+        "repeated_phrase_count": 0,
+        "repeated_sentence_openings": 0
       }
     }
-  },
-  "status": "completed",
-  "created_at": "2026-06-24T20:32:00Z"
+  ],
+  "created_at": "2026-06-24T20:36:00Z"
 }
 ```
 
 ---
 
-## 9. Error Response Format
+## 16. Appeal Endpoint
 
-All API errors use a consistent JSON structure.
+### HTTP Request
+
+```http
+POST /api/v1/submissions/{submission_id}/appeals
+```
+
+### Purpose
+
+Allow a creator to contest an attribution decision. The system records the appeal reason, preserves the original result and confidence score, changes the submission status to `under_review`, and writes a separate appeal event to the audit log.
+
+Automated reclassification is not included in the first version. The appeal workflow exists to preserve the creator's objection and mark the case for human review.
+
+### Request Body Schema
+
+| Field | Type | Required | Description | Example Value |
+| :--- | :--- | :---: | :--- | :--- |
+| `creator_id` | string or null | No | Optional identifier for the creator submitting the appeal. | `"creator_123"` |
+| `reason` | string | Yes | Creator's explanation for why the decision should be reviewed. | `"The repeated structure is intentional and part of the poem's style."` |
+
+### Appeal Request Example
+
+```json
+{
+  "creator_id": "creator_123",
+  "reason": "I wrote this poem myself over several drafts. The repeated structure is an intentional stylistic choice."
+}
+```
+
+### Appeal Processing Steps
+
+1. Verify that the original submission exists.
+2. Validate that the appeal reason is not empty.
+3. Save the creator's appeal reason.
+4. Preserve the original attribution result and confidence score.
+5. Preserve the individual signal scores for review.
+6. Change the submission status to `under_review`.
+7. Write an `appeal_submitted` event to the audit log.
+8. Return the appeal ID and updated submission status.
+
+### Successful Appeal Response
+
+```json
+{
+  "appeal_id": "app_9c4012",
+  "submission_id": "sub_7f21c8",
+  "status": "under_review",
+  "message": "Your appeal has been recorded and the submission is now under review.",
+  "created_at": "2026-06-24T20:45:00Z"
+}
+```
+
+---
+
+## 17. Optional Read Endpoints
+
+### Retrieve One Submission
+
+```http
+GET /api/v1/submissions/{submission_id}
+```
+
+Returns the original decision, signal scores, transparency label, current status, and appeal information.
+
+### Retrieve Recent Audit Events
+
+```http
+GET /api/v1/log
+```
+
+Returns recent audit events. For privacy and performance, the endpoint may return only the most recent 100 entries.
+
+---
+
+## 18. Rate Limiting
+
+The submission endpoint uses IP-based rate limiting:
+
+```text
+10 submissions per minute per IP address
+100 submissions per day per IP address
+```
+
+The appeal endpoint uses a lower limit:
+
+```text
+5 appeals per hour per IP address
+```
+
+### Rate-Limit Response
+
+```json
+{
+  "detail": "Rate limit exceeded. Please try again later."
+}
+```
+
+HTTP status:
+
+```text
+429 Too Many Requests
+```
+
+In a production system, rate limits should ideally use authenticated account IDs in addition to IP addresses.
+
+---
+
+## 19. Error Response Format
+
+FastAPI and Pydantic may return validation errors in their default format. For custom application errors, the project can use this simple structure:
+
+```json
+{
+  "detail": "Human-readable explanation of the error."
+}
+```
+
+For endpoints that need more detail, this expanded structure may be used:
 
 ```json
 {
@@ -297,214 +612,225 @@ All API errors use a consistent JSON structure.
 
 ---
 
-## 10. HTTP Status Codes
+## 20. HTTP Status Codes
 
-| Status Code | Name                   | When It Is Returned                                                     |
-| :---------: | :--------------------- | :---------------------------------------------------------------------- |
-|    `201`    | Created                | The submission was accepted, analyzed, logged, and stored successfully. |
-|    `400`    | Bad Request            | The JSON body is malformed or cannot be parsed.                         |
-|    `401`    | Unauthorized           | The authentication token is missing or invalid.                         |
-|    `413`    | Payload Too Large      | The submitted content exceeds the maximum allowed size.                 |
-|    `415`    | Unsupported Media Type | The request does not use `application/json`.                            |
-|    `422`    | Unprocessable Content  | The JSON is valid, but required fields or field values fail validation. |
-|    `429`    | Too Many Requests      | The caller has exceeded the configured submission rate limit.           |
-|    `500`    | Internal Server Error  | An unexpected server-side error occurred.                               |
-|    `503`    | Service Unavailable    | The attribution pipeline is temporarily unavailable.                    |
+### Submission Endpoint Errors
+
+| Status Code | Situation |
+| ---: | :--- |
+| `400` | Empty or invalid content |
+| `422` | Request does not match the expected schema |
+| `429` | Rate limit exceeded |
+| `500` | Unexpected analysis, storage, or audit-log failure |
+
+### Appeal Endpoint Errors
+
+| Status Code | Situation |
+| ---: | :--- |
+| `400` | Appeal reason is empty |
+| `404` | Submission does not exist |
+| `409` | An active appeal already exists |
+| `429` | Appeal rate limit exceeded |
+| `500` | Appeal could not be stored or logged |
 
 ---
 
-## 11. Error Examples
+## 21. Error Examples
 
-### 400 Bad Request
-
-Returned when the request body contains malformed JSON.
+### Empty Content
 
 ```json
 {
-  "error": "invalid_json",
-  "message": "The request body must contain valid JSON.",
-  "details": {}
+  "detail": "Content cannot be empty."
 }
 ```
 
-### 401 Unauthorized
-
-Returned when the bearer token is missing or invalid.
-
-```json
-{
-  "error": "unauthorized",
-  "message": "A valid bearer token is required to access this endpoint.",
-  "details": {}
-}
-```
-
-### 413 Payload Too Large
-
-Returned when the submitted content exceeds the configured maximum length.
-
-```json
-{
-  "error": "content_too_large",
-  "message": "The submitted content exceeds the maximum allowed length.",
-  "details": {
-    "maximum_characters": 10000
-  }
-}
-```
-
-### 415 Unsupported Media Type
-
-Returned when the request does not use the correct content type.
-
-```json
-{
-  "error": "unsupported_media_type",
-  "message": "The request must use the application/json content type.",
-  "details": {}
-}
-```
-
-### 422 Unprocessable Content
-
-Returned when required fields are missing or invalid.
+### Validation Error
 
 ```json
 {
   "error": "validation_error",
   "message": "The submitted request contains invalid fields.",
   "details": {
-    "content": "Content must not be empty.",
-    "content_type": "Supported values are poem, short_story, blog_post, and other."
+    "content": "Content must contain at least 10 characters."
   }
 }
 ```
 
-### 429 Too Many Requests
-
-Returned when the caller exceeds the configured submission rate limit.
+### Rate Limit Exceeded
 
 ```json
 {
-  "error": "rate_limit_exceeded",
-  "message": "Too many attribution requests. Please try again later.",
-  "details": {
-    "retry_after_seconds": 60
-  }
+  "detail": "Rate limit exceeded. Please try again later."
 }
 ```
 
-Recommended response header:
-
-```http
-Retry-After: 60
-```
-
-### 500 Internal Server Error
-
-Returned when an unexpected server-side error occurs.
+### Submission Not Found
 
 ```json
 {
-  "error": "internal_server_error",
-  "message": "An unexpected error occurred while processing the submission.",
-  "details": {}
+  "detail": "Submission does not exist."
 }
 ```
 
-### 503 Service Unavailable
-
-Returned when the attribution pipeline is temporarily unavailable.
+### Duplicate Active Appeal
 
 ```json
 {
-  "error": "detection_service_unavailable",
-  "message": "The attribution analysis service is temporarily unavailable. Please try again later.",
-  "details": {}
+  "detail": "An active appeal already exists for this submission."
 }
 ```
 
 ---
 
-## 12. Submission Processing Flow
+## 22. Audit Log Design
 
-When the endpoint receives a request, the backend performs the following steps:
+The audit log uses JSON Lines format.
 
-1. Authenticate the request.
-2. Validate the request headers.
-3. Validate that the JSON request body is well-formed.
-4. Validate the required fields.
-5. Validate the submitted `content_type`.
-6. Validate the content length.
-7. Check the configured submission rate limit.
-8. Generate a unique `submission_id`.
-9. Run the submitted content through at least two distinct detection signals.
-10. Normalize the individual signal scores.
-11. Combine the signal scores into a final AI-likelihood score.
-12. Calculate the attribution result.
-13. Calculate the confidence score.
-14. Select the appropriate transparency label.
-15. Store the submission record and attribution decision.
-16. Write the decision, confidence score, signal results, and label variant to the structured audit log.
-17. Return the completed attribution response.
+File:
+
+```text
+data/audit.jsonl
+```
+
+Each line contains one complete JSON object. The raw submitted content should **not** be written to the audit log because creative submissions may contain private or copyrighted material.
+
+### Attribution Decision Event Example
+
+```json
+{"timestamp":"2026-06-24T20:30:00Z","event_type":"attribution_decision","submission_id":"sub_7f21c8","result":"uncertain","ai_likelihood":0.58,"confidence":0.61,"signals":[{"name":"stylometric_consistency","ai_likelihood":0.72},{"name":"pattern_repetition","ai_likelihood":0.44}],"status":"analyzed"}
+```
+
+### High-Confidence AI Event Example
+
+```json
+{"timestamp":"2026-06-24T20:35:00Z","event_type":"attribution_decision","submission_id":"sub_a214ff","result":"likely_ai","ai_likelihood":0.91,"confidence":0.89,"signals":[{"name":"stylometric_consistency","ai_likelihood":0.88},{"name":"pattern_repetition","ai_likelihood":0.94}],"status":"analyzed"}
+```
+
+### Appeal Event Example
+
+```json
+{"timestamp":"2026-06-24T20:45:00Z","event_type":"appeal_submitted","appeal_id":"app_9c4012","submission_id":"sub_7f21c8","original_result":"uncertain","original_confidence":0.61,"creator_reason":"I wrote this poem myself over several drafts. The repeated structure is intentional.","new_status":"under_review"}
+```
+
+### Required Decision Log Fields
+
+Every attribution-decision log entry should include:
+
+- timestamp,
+- event type,
+- submission ID,
+- attribution result,
+- AI-likelihood score,
+- confidence score,
+- signal names,
+- individual signal scores,
+- and submission status.
+
+### Required Appeal Log Fields
+
+Every appeal log entry should include:
+
+- timestamp,
+- appeal ID,
+- submission ID,
+- original result,
+- original confidence,
+- creator's reasoning,
+- and updated submission status.
 
 ---
 
-## 13. Detection Signal Output
+## 23. Graceful Degradation Rules
 
-The `signals` object contains the individual results from each detection signal. Each signal should return a normalized score between `0.0` and `1.0`.
+### Invalid or Too-Short Content
 
-In this design, a higher signal score means the text shows stronger evidence associated with AI-generated writing.
+If the submitted content is empty or below the minimum length, the API should return a validation error. If the content is technically valid but too short for meaningful analysis, the detection pipeline should reduce confidence and usually return `uncertain`.
 
-Example:
+### Signal Failure
+
+If one detection signal fails:
+
+1. Record the failure in the audit log.
+2. Do not silently treat the failed signal as `0`.
+3. Use the remaining signal only if the response clearly indicates reduced confidence.
+4. Prefer an `uncertain` classification.
+5. Include which signal failed in internal response data or logs.
+
+Example reduced-confidence response:
 
 ```json
-"signals": {
-  "stylometric_signal": {
-    "score": 0.61,
-    "details": {
-      "sentence_length_variation": 0.42,
-      "lexical_diversity": 0.67
-    }
+{
+  "submission_id": "sub_failed_signal",
+  "status": "analyzed",
+  "attribution": {
+    "result": "uncertain",
+    "ai_likelihood": 0.52,
+    "confidence": 0.32
   },
-  "language_pattern_signal": {
-    "score": 0.51,
-    "details": {
-      "repetition_score": 0.48,
-      "predictability_score": 0.54
+  "transparency_label": {
+    "variant": "uncertain",
+    "text": "Attribution uncertain: Our automated analysis could not confidently determine whether AI tools were involved. This content should not be treated as confirmed AI-generated or confirmed human-created."
+  },
+  "signals": [
+    {
+      "name": "stylometric_consistency",
+      "ai_likelihood": 0.52
     }
-  }
+  ],
+  "warning": "One analysis signal was unavailable.",
+  "created_at": "2026-06-24T20:50:00Z"
 }
 ```
 
-The final implementation should document how each signal is calculated, what it captures, and what its limitations are.
+### Database Failure
+
+If the database write fails, return a `500` response. The API should not present an unstored attribution decision as successfully completed.
+
+### Audit-Log Failure
+
+The database is the primary record, but the project requires a structured audit log. If the audit log cannot be written, the system should return a failure rather than silently losing the audit event.
 
 ---
 
-## 14. Confidence Score Interpretation
+## 24. Database Fields Reflected by the API
 
-The `confidence_score` represents how strongly the system supports the returned attribution result.
+### Submissions Table
 
-A confidence score close to `1.0` means the system is highly confident in the returned result. A score near the decision boundary means the system should return an uncertain label or a lower-confidence label.
+| Field | Type | Description |
+| :--- | :--- | :--- |
+| `submission_id` | string | Unique submission identifier |
+| `creator_id` | string or null | Optional creator identifier |
+| `title` | string or null | Content title |
+| `content` | text | Original submitted text |
+| `result` | string | `likely_ai`, `likely_human`, or `uncertain` |
+| `ai_likelihood` | float | Combined AI score |
+| `confidence` | float | Confidence in the result |
+| `label_variant` | string | Transparency-label variant |
+| `label_text` | text | Exact displayed transparency label |
+| `signals_json` | JSON/text | Individual signal outputs |
+| `status` | string | Current submission status |
+| `created_at` | datetime | Initial analysis time |
+| `updated_at` | datetime | Last status update |
 
-Example interpretation:
+### Appeals Table
 
-| Confidence Score | Example Result                | Label Behavior                                 |
-| :--------------: | :---------------------------- | :--------------------------------------------- |
-| `0.90` to `1.00` | `likely_ai` or `likely_human` | High-confidence label                          |
-| `0.60` to `0.89` | `likely_ai` or `likely_human` | Lower-confidence label or cautious label       |
-| `0.40` to `0.59` | `uncertain`                   | Uncertain label                                |
-| `0.00` to `0.39` | Depends on scoring design     | Usually low-confidence or opposite-side result |
-
-The exact thresholds will be finalized during implementation and documented in the README.
+| Field | Type | Description |
+| :--- | :--- | :--- |
+| `appeal_id` | string | Unique appeal identifier |
+| `submission_id` | string | Related submission |
+| `creator_id` | string or null | Creator submitting the appeal |
+| `reason` | text | Creator's explanation |
+| `original_result` | string | Classification at appeal time |
+| `original_confidence` | float | Confidence at appeal time |
+| `status` | string | Appeal review status |
+| `created_at` | datetime | Appeal creation time |
 
 ---
 
-## 15. Swagger and OpenAPI Documentation
+## 25. FastAPI Documentation Target
 
-Swagger documentation is not a separate required feature unless the project instructions explicitly require it. However, it is recommended because it gives developers and graders an interactive way to inspect and test the API.
-
-If Provenance Guard is implemented with FastAPI, the OpenAPI schema and documentation pages are generated automatically.
+If implemented with FastAPI, the OpenAPI documentation will be generated automatically.
 
 ### Swagger UI
 
@@ -512,22 +838,11 @@ If Provenance Guard is implemented with FastAPI, the OpenAPI schema and document
 http://localhost:8000/docs
 ```
 
-Swagger UI allows a user or grader to:
-
-* view available endpoints,
-* inspect request and response schemas,
-* review documented status codes,
-* enter a request body,
-* send a live test request,
-* and view the returned response.
-
 ### ReDoc
 
 ```text
 http://localhost:8000/redoc
 ```
-
-ReDoc provides a documentation-focused presentation of the same OpenAPI specification.
 
 ### OpenAPI JSON
 
@@ -535,89 +850,29 @@ ReDoc provides a documentation-focused presentation of the same OpenAPI specific
 http://localhost:8000/openapi.json
 ```
 
-This endpoint returns the machine-readable OpenAPI schema.
-
-### Documentation Recommendation
-
 The FastAPI implementation should define:
 
-* Pydantic request models,
-* Pydantic response models,
-* field descriptions,
-* example request bodies,
-* example response bodies,
-* endpoint summaries,
-* endpoint descriptions,
-* success status codes,
-* and documented error responses.
+- Pydantic request models,
+- Pydantic response models,
+- field descriptions,
+- example request bodies,
+- example response bodies,
+- endpoint summaries,
+- success status codes,
+- and documented error responses.
 
-Swagger should be treated as an additional testing and demonstration tool. The canonical project documentation should still be committed in:
-
-* `api-design.md`,
-* `planning.md`,
-* `README.md`,
-* source code,
-* tests,
-* and the structured audit log.
+Swagger is useful for testing and demonstration, but the canonical project documentation should still be committed in `api-design.md`, `planning.md`, `README.md`, source code, tests, and the structured audit log.
 
 ---
 
-## 16. Example FastAPI Documentation Target
+## 26. Open Design Decisions
 
-The final FastAPI endpoint should appear in Swagger with information similar to the following:
+The planning document already fixes the major API contract. The remaining implementation details are:
 
-```text
-POST /api/v1/submissions
-Summary: Submit content for attribution analysis
+- whether to use SQLAlchemy or Python `sqlite3`,
+- whether optional read endpoints will be implemented,
+- whether custom error objects or FastAPI default errors will be used consistently,
+- whether production authentication will be added later,
+- and whether signal weights should be adjusted after evaluation.
 
-Request body:
-- creator_id
-- content_type
-- title
-- content
-
-Successful response:
-- 201 Created
-
-Documented errors:
-- 400 Bad Request
-- 401 Unauthorized
-- 413 Payload Too Large
-- 415 Unsupported Media Type
-- 422 Unprocessable Content
-- 429 Too Many Requests
-- 500 Internal Server Error
-- 503 Service Unavailable
-```
-
----
-
-## 17. Open Design Decisions
-
-The following values will be finalized before implementation:
-
-* minimum accepted content length,
-* maximum accepted content length,
-* exact rate limit,
-* rate-limit identifier,
-* final detection signal names,
-* signal score formats,
-* signal weights,
-* confidence thresholds,
-* final transparency-label wording,
-* authentication implementation,
-* storage method,
-* audit log format,
-* and whether `GET /api/v1/submissions/{submission_id}` will be publicly accessible.
-
----
-
-## 18. Future Endpoint Consideration
-
-A future version of the API may include a read endpoint for retrieving a previous attribution decision:
-
-```http
-GET /api/v1/submissions/{submission_id}
-```
-
-This endpoint is not required for the first implementation milestone, but it may be useful for audit review, moderation dashboards, and creator appeal workflows.
+The API should not reintroduce required fields or labels that conflict with the planning document.
